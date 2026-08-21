@@ -3,6 +3,7 @@ import {
   createOrGetSession,
   CHAT_MESSAGES_DELETED_EVENT,
   CHAT_MESSAGE_PUSHED_EVENT,
+  CHAT_RESPONSE_BATCH_REPLACED_EVENT,
   getLatestCharacterStateValues,
   hydrateChatStorage,
   loadChatAppSettings,
@@ -39,7 +40,8 @@ import type { MemoryConfig, MemoryEntry } from "./memory-types";
 import { retrieveCoreMemoriesForPrompt, retrieveMemoriesForPrompt } from "./memory-service";
 import { formatCoreMemories, formatLongTermMemories } from "./memory-injector";
 import { prepareShortTermContext, type RecentBlock, type UnifiedRecentItem } from "./short-term-assembler";
-import { assemblePromptPayload, type LLMMessage } from "./llm-prompt-assembler";
+import { applyEditRegex, assemblePromptPayload, type LLMMessage } from "./llm-prompt-assembler";
+import { MacroEngine } from "./macro-engine";
 import {
   appendEmptyGenerateGuardMessage,
   applyVisionImagePromptLimit,
@@ -49,17 +51,19 @@ import {
   buildOfflineBilingualInstruction,
 } from "./chat-engine";
 import { nativeToolProtocolForConfig } from "./llm-provider-adapter";
+import { stripHallucinatedTimestamps } from "./api-helpers";
 import { getEnabledTools } from "./tool-storage";
-import { formatToolsForPrompt } from "./tool-prompt";
 import { getCustomStickerExample, getCustomStickerNames, resolveCustomStickerMap } from "./custom-sticker-storage";
 import { getChatImageFromIndexedDB } from "./chat-asset-storage";
 import { buildCalendarScheduleMarker, getCurrentCalendarScheduleForPrompt } from "./calendar-storage";
 import { getWeekStartIso } from "./calendar-utils";
+import { buildCharacterTimeContext } from "./character-time";
 import { isNeteaseConfigured } from "./music-service";
 import { kvGet, kvSet, registerKvMigration } from "./kv-db";
 import {
   isCloudBackupConfigured,
   loadCloudBackupConfig,
+  normalizeBackupUrl,
   CLOUD_BACKUP_BUCKET,
   type CloudBackupConfig,
 } from "./cloud-backup/config";
@@ -72,10 +76,18 @@ const WEIXIN_CLOUD_CONFIG_KEY = "weixin_cloud_sync_config_v1";
 const WEIXIN_CLOUD_PREFIX = "weixin-cloud";
 const WEIXIN_CLOUD_INDEX_PATH = `${WEIXIN_CLOUD_PREFIX}/index.json`;
 const WEIXIN_CLOUD_HISTORY_SLOT_TOKEN = "__AI_PHONE_WEIXIN_CLOUD_HISTORY_SLOT_V1__";
+/** v2 深度哨兵：__AI_PHONE_WX_SLOT_D<d>__ 标记「距离历史底部 d 条」的位置 */
+const WEIXIN_CLOUD_DEPTH_SLOT_PREFIX = "__AI_PHONE_WX_SLOT_D";
+/** 历史起点哨兵：把「同步时已烘焙的历史」从结构块里切出来，深度注入才能插回它内部 */
+const WEIXIN_CLOUD_HISTORY_HEAD_TOKEN = "__AI_PHONE_WX_SLOT_HEAD__";
+/** 哨兵条数上限：深度再大也没有实际意义，且每个哨兵都会占一条历史位 */
+const WEIXIN_CLOUD_MAX_DEPTH_SLOTS = 48;
 const WEIXIN_CLOUD_CHAT_APP_TAGS = ["chat", "text"];
 const DEFAULT_MESSAGE_LIMIT = 80;
 const REALTIME_PULL_INTERVAL_MS = 8000;
 const LOCAL_UPLOAD_FLUSH_DELAY_MS = 500;
+const RUNTIME_CONFIG_SYNC_DEBOUNCE_MS = 3000;
+const RUNTIME_AUTO_SYNC_THROTTLE_MS = 60 * 60 * 1000;
 
 registerKvMigration(WEIXIN_CLOUD_CONFIG_KEY);
 
@@ -146,7 +158,17 @@ export type WeixinCloudPromptContext = {
   offlineBilingualInstruction: string;
   offlineSummaryTag: string;
   enableVision: boolean;
+  /** 云端助手是否发送媒体回复（生图/表情包/语音卡）；核心模块按此开关执行 */
+  mediaReply?: boolean;
   timeAware: boolean;
+  /**
+   * 用户设备时区（IANA）。云函数跑在 UTC，不下发这个字段的话它给微信消息打的
+   * 时间戳会比运行包里烘焙的小手机历史时间戳整整差几个时区，同一段提示词里出现
+   * 两套钟——既让模型看到时间跳变，也更容易照着编时间戳。
+   */
+  promptTimeZone?: string;
+  /** 与小手机 getPromptTimestampOptionsForTimeContext 对齐：角色时区与系统时区有差异时才带时区名 */
+  promptTimestampIncludeZone?: boolean;
   nativeToolHistory: boolean;
 };
 
@@ -163,13 +185,36 @@ export type WeixinCloudImageGenerationContext = {
   referenceUpdatedAt?: number;
 };
 
+/**
+ * 轻量提示词模板：助手拿它 + 新微信消息拼出完整提示词，不需要在云端跑一遍组装器。
+ *
+ * v1 只有 before/after 两段，切分点是历史末尾的单个 slot——深度注入（世界书
+ * position=4、预设 injection_position≠0）在同步那一刻就被算好位置钉进 beforeMessages，
+ * 之后微信每来一条消息，这些条目距离底部就远一条，越聊越飘。
+ *
+ * v2 在历史末尾插 maxDepth+1 个哨兵 slot，把「距离底部 d 条」这个位置切出来，
+ * 助手按当前的新消息条数重新定位。beforeMessages / afterMessages 仍按 v1 语义填好，
+ * 老助手（未更新的本地包）读到 v2 模板也能照常工作，只是恢复成 v1 的漂移行为。
+ */
 export type WeixinCloudPromptTemplate = {
-  version: 1;
+  version: 1 | 2;
   slotToken: string;
   beforeMessages: LLMMessage[];
   afterMessages: LLMMessage[];
   baseHistoryLength: number;
   createdAt: string;
+  /** v2：历史之上的固定部分（角色卡、预设前置块等） */
+  structuralMessages?: LLMMessage[];
+  /**
+   * v2：同步那一刻已经烘焙好的历史消息，单独成段。
+   * 助手把它和新微信消息接成一条完整历史再算深度——否则新消息条数少于 depth 时，
+   * 注入块没法插回旧历史内部，只能贴在它下面（与小手机不一致）。
+   */
+  bakedHistoryMessages?: LLMMessage[];
+  /** v2：depth 段，助手把 messages 放到「完整历史倒数第 depth 条」之前 */
+  depthSegments?: Array<{ depth: number; messages: LLMMessage[] }>;
+  /** v2：本次烘焙覆盖到的最大深度，超过它的注入仍留在 structuralMessages 里 */
+  maxDepth?: number;
 };
 
 export type WeixinCloudRuntimeIndexItem = {
@@ -210,6 +255,9 @@ export type WeixinCloudStoredMessage = {
   createdAt?: string;
   role: "user" | "assistant" | "system";
   content: string;
+  /** 微信收到的图片（已解密）在备份桶里的存储路径与类型，由助手写入 */
+  imagePath?: string;
+  imageMime?: string;
   raw?: unknown;
   needsReply?: boolean;
   repliedAt?: string;
@@ -258,6 +306,234 @@ export function saveWeixinCloudSyncConfig(config: WeixinCloudSyncConfig): void {
 
 export function isWeixinCloudSupabaseReady(config: CloudBackupConfig = loadCloudBackupConfig()): boolean {
   return isCloudBackupConfigured(config);
+}
+
+// ---- 微信云端助手（Supabase Edge Function 托管自动回复） ----
+
+const WEIXIN_CLOUD_CRON_SECRET_PATH = `${WEIXIN_CLOUD_PREFIX}/cron-secret.json`;
+const WEIXIN_CLOUD_ASSISTANT_STATE_PATH = `${WEIXIN_CLOUD_PREFIX}/state/cloud-assistant.json`;
+
+/** 用户在 Supabase 控制台创建云函数时必须使用的名字（决定函数 URL）。 */
+export const WEIXIN_CLOUD_FUNCTION_SLUG = "weixin-assistant";
+export const WEIXIN_CLOUD_CRON_JOB_NAME = "ai-phone-weixin-assistant";
+
+export type WeixinCloudAssistantHeartbeat = {
+  lastRunAt?: string;
+  lastError?: string;
+  polled?: number;
+  received?: number;
+  stored?: number;
+  sent?: number;
+  elapsedMs?: number;
+  /** bucket = 正在使用小手机同步的最新核心；bundled = 使用函数内置版本 */
+  codeSource?: string;
+};
+
+function requireCloudBackupConfig(): CloudBackupConfig {
+  const config = loadCloudBackupConfig();
+  if (!isCloudBackupConfigured(config)) {
+    throw new Error("请先在数据管理里配置 Supabase 云端备份。");
+  }
+  return config;
+}
+
+export function buildWeixinCloudAssistantFunctionUrl(config: CloudBackupConfig = loadCloudBackupConfig()): string {
+  const base = normalizeBackupUrl(config.url);
+  if (!base) throw new Error("请先在数据管理里配置 Supabase 云端备份。");
+  return `${base}/functions/v1/${WEIXIN_CLOUD_FUNCTION_SLUG}`;
+}
+
+/**
+ * 定时任务调用云函数用的共享密钥。云函数没有独立配置入口，密钥直接存在用户
+ * 自己的备份桶里（云函数用 service_role 读同一对象做比对），小手机负责首次生成。
+ */
+export async function ensureWeixinCloudCronSecret(): Promise<string> {
+  const config = requireCloudBackupConfig();
+  await ensureBucket(config);
+
+  const existing = await getObject(config, WEIXIN_CLOUD_CRON_SECRET_PATH);
+  if (existing) {
+    try {
+      const parsed = JSON.parse(await existing.text()) as { token?: unknown };
+      if (typeof parsed.token === "string" && parsed.token.trim().length >= 16) return parsed.token.trim();
+    } catch {
+      // 内容损坏则重新生成覆盖
+    }
+  }
+
+  const bytes = new Uint8Array(24);
+  crypto.getRandomValues(bytes);
+  const token = Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+  await putObject(config, WEIXIN_CLOUD_CRON_SECRET_PATH, JSON.stringify({
+    format: "ai-phone-weixin-cloud-cron-secret",
+    version: 1,
+    token,
+    createdAt: new Date().toISOString(),
+  }, null, 2), "application/json");
+  return token;
+}
+
+/** 生成已填好用户项目 URL 和密钥的定时任务 SQL，粘贴到 Supabase SQL Editor 即可。 */
+export function buildWeixinCloudAssistantCronSql(token: string, config: CloudBackupConfig = loadCloudBackupConfig()): string {
+  const functionUrl = buildWeixinCloudAssistantFunctionUrl(config);
+  return `-- AI Phone 微信云端助手定时任务：每分钟触发一次，云函数内部每 ~12 秒子轮询微信消息并自动回复。
+-- 回复速度与旧的 10 秒定时基本一致，但 Edge Function 调用次数降到 1/6（约 4.3 万次/月）。
+-- 在 Supabase Dashboard → SQL Editor 里整段执行；重复执行会覆盖同名任务，可安全重跑。
+-- 前提：已在 Edge Functions 里部署名为 ${WEIXIN_CLOUD_FUNCTION_SLUG} 的云函数，并关闭其 JWT 校验。
+
+create extension if not exists pg_cron;
+create extension if not exists pg_net;
+
+select cron.schedule('${WEIXIN_CLOUD_CRON_JOB_NAME}', '1 minute', $CRON$
+  select net.http_post(
+    url     := '${functionUrl}',
+    headers := jsonb_build_object('Content-Type', 'application/json'),
+    body    := jsonb_build_object('token', '${token}', 'bucket', '${CLOUD_BACKUP_BUCKET}', 'mode', 'loop'),
+    timeout_milliseconds := 8000
+  );
+$CRON$);
+
+-- pg_cron 每次运行都会往 cron.job_run_details 记一行，长期不清会蚕食数据库容量；
+-- 挂一个每天清理的任务，只保留最近 3 天。
+select cron.schedule('${WEIXIN_CLOUD_CRON_JOB_NAME}-cleanup', '0 3 * * *', $CRON$
+  delete from cron.job_run_details where end_time < now() - interval '3 days';
+$CRON$);
+
+-- 停用云端助手时执行：
+-- select cron.unschedule('${WEIXIN_CLOUD_CRON_JOB_NAME}');
+-- select cron.unschedule('${WEIXIN_CLOUD_CRON_JOB_NAME}-cleanup');
+`;
+}
+
+/** 读取云函数每次运行后写回的心跳状态；null 表示云函数从未成功运行过。 */
+export async function fetchWeixinCloudAssistantHeartbeat(): Promise<WeixinCloudAssistantHeartbeat | null> {
+  const config = requireCloudBackupConfig();
+  const blob = await getObject(config, WEIXIN_CLOUD_ASSISTANT_STATE_PATH);
+  if (!blob) return null;
+  try {
+    const parsed = JSON.parse(await blob.text()) as WeixinCloudAssistantHeartbeat & { format?: string };
+    if (parsed?.format !== "ai-phone-weixin-cloud-assistant-state") return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 通过 Supabase 管理 API 一键部署云函数（等价于 supabase functions deploy --use-api）。
+ * 需要用户提供账号 Access Token（supabase.com/dashboard/account/tokens 生成）；
+ * token 只在本次请求中使用，不做任何持久化。部署时直接指定 verify_jwt=false，
+ * 用户无需再去函数设置里关 JWT 开关。
+ */
+export async function deployWeixinCloudFunction(accessToken: string): Promise<void> {
+  const config = requireCloudBackupConfig();
+  const token = accessToken.trim();
+  if (!token) throw new Error("请先粘贴 Supabase Access Token。");
+
+  const base = normalizeBackupUrl(config.url);
+  const ref = (() => {
+    try {
+      return new URL(base).hostname.split(".")[0] || "";
+    } catch {
+      return "";
+    }
+  })();
+  if (!ref) throw new Error("无法从云端备份地址解析项目标识，请检查数据管理里的 Supabase URL。");
+
+  const codeRes = await fetch("/weixin-local-assistant/cloud-function.mjs", { cache: "no-store" });
+  if (!codeRes.ok) throw new Error("获取云函数代码失败，请刷新页面重试。");
+  const code = await codeRes.text();
+
+  // 经站点服务端代理转发（/api/weixin/deploy-function）：api.supabase.com
+  // 不对第三方站点来源返回 CORS 放行头，浏览器直连会被拦截，与 iLink
+  // 走 /api/weixin 代理是同一类问题。token 仅透传，服务端不存储不记录。
+  let res: Response;
+  try {
+    res = await fetch("/api/weixin/deploy-function", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ref, token, code }),
+    });
+  } catch {
+    throw new Error("无法访问站点部署接口，请检查网络后重试；也可改用下方「手动部署方式」。");
+  }
+  if (res.status === 502) {
+    throw new Error("服务器暂时连不上 Supabase 管理接口，请稍后重试；也可改用下方「手动部署方式」。");
+  }
+
+  if (res.status === 401) {
+    throw new Error("Access Token 无效或已过期，请到 supabase.com → Account → Access Tokens 重新生成。");
+  }
+  if (res.status === 403) {
+    throw new Error("这个 Access Token 没有该项目的权限，请确认它来自和云端备份同一个 Supabase 账号。");
+  }
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new Error(`部署失败（HTTP ${res.status}）：${text.slice(0, 200) || "未知错误"}`);
+  }
+}
+
+/** 在线开启/停用云端定时轮询：由云函数直连数据库执行 cron.schedule / cron.unschedule。 */
+export async function setWeixinCloudAssistantScheduled(enabled: boolean): Promise<{ scheduled: boolean }> {
+  const config = requireCloudBackupConfig();
+  const token = await ensureWeixinCloudCronSecret();
+  const url = buildWeixinCloudAssistantFunctionUrl(config);
+
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token, bucket: CLOUD_BACKUP_BUCKET, action: enabled ? "enable" : "disable" }),
+    });
+  } catch {
+    throw new Error("无法访问云函数。请先完成①②两步（部署 weixin-assistant 函数并关闭 JWT 校验）。");
+  }
+
+  const data = await res.json().catch(() => null) as { ok?: boolean; scheduled?: boolean; error?: string } | null;
+  if (res.status === 401) {
+    throw new Error(data?.error === "invalid_token"
+      ? "云函数密钥不匹配，请重新部署最新的云函数代码后重试。"
+      : "云函数拒绝访问（401）。请在函数的 Settings 里关掉「Verify JWT with legacy secret」（部分版本叫 Enforce JWT verification）并保存后重试。");
+  }
+  if (!res.ok || !data?.ok) {
+    throw new Error(data?.error || `云函数返回 HTTP ${res.status}`);
+  }
+  if (typeof data.scheduled !== "boolean") {
+    throw new Error("云函数版本较旧，不支持在线开关。请点「复制云函数代码」，到函数的 Code 标签替换为最新代码重新部署；或使用「复制定时 SQL」手动操作。");
+  }
+  return { scheduled: data.scheduled };
+}
+
+/** 从浏览器直接调用一次云函数，验证部署是否成功。 */
+export async function testWeixinCloudAssistantOnce(): Promise<{ ok: boolean; sent: number; error?: string }> {
+  const config = requireCloudBackupConfig();
+  const token = await ensureWeixinCloudCronSecret();
+  const url = buildWeixinCloudAssistantFunctionUrl(config);
+
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      // debug 同时强制全量扫描一次：手动验证不吃「待回复标志」的空闲短路，
+      // 保证「拉消息 → 生成 → 回复」全链路真实跑一遍。
+      body: JSON.stringify({ token, bucket: CLOUD_BACKUP_BUCKET, debug: true }),
+    });
+  } catch {
+    throw new Error("无法访问云函数。请确认已部署名为 weixin-assistant 的 Edge Function，并已关闭该函数的 JWT 校验。");
+  }
+
+  const data = await res.json().catch(() => null) as { ok?: boolean; sent?: number; error?: string } | null;
+  if (res.status === 401) {
+    throw new Error(data?.error === "invalid_token"
+      ? "云函数密钥不匹配，请重新复制定时 SQL 并在 SQL Editor 里重新执行。"
+      : "云函数拒绝访问（401）。请在函数的 Settings 里关掉「Verify JWT with legacy secret」（部分版本叫 Enforce JWT verification）并保存后重试。");
+  }
+  if (!res.ok || !data?.ok) {
+    throw new Error(data?.error || `云函数返回 HTTP ${res.status}`);
+  }
+  return { ok: true, sent: Number(data.sent) || 0, error: data.error };
 }
 
 export function buildWeixinLocalAssistantConfigCode(
@@ -420,67 +696,192 @@ export function buildWeixinCloudPromptMessages(
   return messages;
 }
 
-function buildWeixinCloudPromptTemplate(snapshot: WeixinCloudRuntimeSnapshot): WeixinCloudPromptTemplate {
+export function buildWeixinCloudPromptTemplate(snapshot: WeixinCloudRuntimeSnapshot): WeixinCloudPromptTemplate {
   const context = snapshot.promptContext;
-  const slotMessage: ChatMessage = {
-    id: "weixin-cloud-history-slot",
+  // maxDepth + 1 个哨兵：depth=d 的注入块（order < 历史块的 999）会落在 slot_{d+1}
+  // 和 slot_d 之间，多插一个才能把最大深度那一档也单独切出来。
+  const maxDepth = resolveWeixinCloudMaxInjectionDepth(snapshot);
+  const slotCount = Math.min(WEIXIN_CLOUD_MAX_DEPTH_SLOTS, Math.max(2, maxDepth + 1));
+  // 由深到浅追加，最后一条哨兵位于历史最底部（depth 1）
+  const slotDepths = Array.from({ length: slotCount }, (_, i) => slotCount - i);
+  const slotMessage = (id: string, content: string, createdAt: string): ChatMessage => ({
+    id,
     sessionId: snapshot.session.id,
     role: "system",
-    content: WEIXIN_CLOUD_HISTORY_SLOT_TOKEN,
+    content,
     status: "sent",
-    createdAt: snapshot.createdAt,
+    createdAt,
+  });
+  // 短期时间线是按时间戳排序的，哨兵的时间必须压过整条线的两端，否则一条时间戳比
+  // 同步时刻还晚的历史消息（时钟偏差、导入的旧数据）就能把哨兵挤到历史中间，
+  // 切出来的段全错。ISO 字符串按字典序即时间序；并列时按加入顺序决胜，
+  // 头哨兵排在最前、深度哨兵追加在最后，所以取闭区间端点就够。
+  const timeline = [
+    ...context.promptHistory.map(message => message.createdAt),
+    ...context.unifiedRecentItems.map(item => item.timestamp),
+    snapshot.createdAt,
+  ].filter(Boolean).sort();
+  const headCreatedAt = timeline[0] ?? snapshot.createdAt;
+  const slotCreatedAt = timeline[timeline.length - 1] ?? snapshot.createdAt;
+
+  const slotMessages = slotDepths.map(depth =>
+    slotMessage(`weixin-cloud-history-slot-d${depth}`, depthSlotToken(depth), slotCreatedAt));
+
+  // 历史起点哨兵插在最前：它上面是结构块，下面到第一个深度哨兵之间就是已烘焙的历史。
+  const headMessage = slotMessage("weixin-cloud-history-head", WEIXIN_CLOUD_HISTORY_HEAD_TOKEN, headCreatedAt);
+
+  // 前插会把 unifiedRecentItems 里的 historyIndex 全体错位一位，必须同步右移，
+  // 否则历史项会指向错误的消息，烘焙出来的历史顺序整个乱掉。
+  const headHistory = [headMessage, ...context.promptHistory];
+  const headSnapshot: WeixinCloudRuntimeSnapshot = {
+    ...snapshot,
+    promptContext: {
+      ...context,
+      promptHistory: headHistory,
+      unifiedRecentItems: [
+        { kind: "history", timestamp: headCreatedAt, historyIndex: 0 },
+        ...context.unifiedRecentItems.map(item =>
+          item.kind === "history" ? { ...item, historyIndex: item.historyIndex + 1 } : { ...item }),
+      ],
+    },
   };
-  const templateMessages = buildWeixinCloudPromptMessages(snapshot, {
-    history: [...context.promptHistory, slotMessage],
+
+  const templateMessages = buildWeixinCloudPromptMessages(headSnapshot, {
+    history: [...headHistory, ...slotMessages],
     skipEmptyGenerateGuard: true,
   });
-  const split = splitPromptMessagesAtHistorySlot(templateMessages);
+
+  const segments = splitPromptMessagesByTokens(
+    templateMessages,
+    [WEIXIN_CLOUD_HISTORY_HEAD_TOKEN, ...slotDepths.map(depthSlotToken)],
+  );
+  const structuralMessages = segments[0];
+  const bakedHistoryMessages = segments[1];
+  const afterMessages = segments[segments.length - 1];
+  // segments[j]（2 ≤ j ≤ slotCount）= 位于 slot_{slotCount-j+2} 与 slot_{slotCount-j+1}
+  // 之间的内容，也就是 depth = slotCount - j + 1 的注入块。
+  const depthSegments = segments
+    .slice(2, segments.length - 1)
+    .map((messages, index) => ({ depth: slotCount - index - 1, messages }))
+    .filter(segment => segment.messages.length > 0);
+
   return {
-    version: 1,
+    version: 2,
     slotToken: WEIXIN_CLOUD_HISTORY_SLOT_TOKEN,
-    beforeMessages: split.beforeMessages,
-    afterMessages: split.afterMessages,
+    // v1 语义 = 深度注入按「零条新消息」时的位置嵌进已烘焙历史，正是老模板的排布，
+    // 未更新的老助手读到它得到与改动前一致的提示词。
+    beforeMessages: [...structuralMessages, ...interleaveDepthSegments(depthSegments, bakedHistoryMessages)],
+    afterMessages,
     baseHistoryLength: context.promptHistory.length,
     createdAt: snapshot.createdAt,
+    structuralMessages,
+    bakedHistoryMessages,
+    depthSegments,
+    maxDepth: slotCount - 1,
   };
 }
 
-function splitPromptMessagesAtHistorySlot(messages: LLMMessage[]): { beforeMessages: LLMMessage[]; afterMessages: LLMMessage[] } {
-  const beforeMessages: LLMMessage[] = [];
-  const afterMessages: LLMMessage[] = [];
-  let found = false;
+/**
+ * 把 depth 段插回历史：depth = d 表示「距离底部第 d 条」，即插在下标 total - d 之前。
+ * 与助手侧 assistant-core.mjs 的同名函数是同一套规则，改一处要一起改。
+ */
+function interleaveDepthSegments(
+  segments: Array<{ depth: number; messages: LLMMessage[] }>,
+  history: LLMMessage[],
+): LLMMessage[] {
+  const total = history.length;
+  const buckets = new Map<number, LLMMessage[]>();
+  const ordered = [...segments]
+    .filter(segment => segment.messages.length > 0)
+    .sort((a, b) => b.depth - a.depth);
 
-  for (const message of messages) {
-    if (found) {
-      afterMessages.push(stripPromptMessageForCloud(message));
-      continue;
-    }
-
-    if (typeof message.content !== "string" || !message.content.includes(WEIXIN_CLOUD_HISTORY_SLOT_TOKEN)) {
-      beforeMessages.push(stripPromptMessageForCloud(message));
-      continue;
-    }
-
-    const [beforeText, afterText] = splitTextAtFirstToken(message.content, WEIXIN_CLOUD_HISTORY_SLOT_TOKEN);
-    if (beforeText.trim()) {
-      beforeMessages.push(stripPromptMessageForCloud({ ...message, content: beforeText }));
-    }
-    if (afterText.trim()) {
-      afterMessages.push(stripPromptMessageForCloud({ ...message, content: afterText }));
-    }
-    found = true;
+  for (const segment of ordered) {
+    const index = segment.depth <= 0 ? total : (segment.depth >= total ? 0 : total - segment.depth);
+    buckets.set(index, [...(buckets.get(index) ?? []), ...segment.messages]);
   }
 
-  if (!found) {
-    throw new Error("生成微信本地助手运行包失败：未找到微信消息插入点。");
+  const out: LLMMessage[] = [];
+  for (let i = 0; i <= total; i += 1) {
+    const bucket = buckets.get(i);
+    if (bucket) out.push(...bucket);
+    if (i < total) out.push(history[i]);
   }
-  return { beforeMessages, afterMessages };
+  return out;
 }
 
-function splitTextAtFirstToken(text: string, token: string): [string, string] {
-  const index = text.indexOf(token);
-  if (index < 0) return [text, ""];
-  return [text.slice(0, index), text.slice(index + token.length)];
+/** 预设 ABSOLUTE 条目（injection_position ≠ 0）与世界书 position=4 条目里的最大注入深度 */
+function resolveWeixinCloudMaxInjectionDepth(snapshot: WeixinCloudRuntimeSnapshot): number {
+  let maxDepth = 0;
+  for (const prompt of snapshot.preset?.prompts ?? []) {
+    if ((prompt.injection_position ?? 0) === 0) continue;
+    maxDepth = Math.max(maxDepth, Math.floor(prompt.injection_depth ?? 0));
+  }
+  for (const worldBook of snapshot.worldBooks) {
+    for (const entry of worldBook.entries ?? []) {
+      if (entry.disable) continue;
+      if (entry.position !== 4) continue;
+      maxDepth = Math.max(maxDepth, Math.floor(entry.depth ?? 4));
+    }
+  }
+  return Number.isFinite(maxDepth) && maxDepth > 0 ? maxDepth : 0;
+}
+
+function isWeixinCloudDepthSlotMessage(message: ChatMessage): boolean {
+  return typeof message.content === "string"
+    && (message.content.includes(WEIXIN_CLOUD_DEPTH_SLOT_PREFIX)
+      || message.content.includes(WEIXIN_CLOUD_HISTORY_HEAD_TOKEN)
+      || message.content.includes(WEIXIN_CLOUD_HISTORY_SLOT_TOKEN));
+}
+
+function depthSlotToken(depth: number): string {
+  return `${WEIXIN_CLOUD_DEPTH_SLOT_PREFIX}${depth}__`;
+}
+
+/** 组装后的历史块可能把时间戳和哨兵合进同一条消息，切分时把这行时间戳一起丢掉 */
+const WEIXIN_CLOUD_TIMESTAMP_ONLY_LINE = /^\s*[（(]\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?(?:\s+[^)）]*)?[)）]\s*$/;
+
+/**
+ * 按哨兵 token 逐行切分组装结果，返回 tokens.length + 1 段。
+ * 逐行而非按下标切：组装器会把相邻同 role 的块合并成一条消息，一条消息里可能
+ * 同时含多个哨兵，而且开了时间感知时哨兵上面还会多一行时间戳。
+ */
+function splitPromptMessagesByTokens(messages: LLMMessage[], tokens: string[]): LLMMessage[][] {
+  const segments: LLMMessage[][] = [[]];
+  let tokenIndex = 0;
+
+  for (const message of messages) {
+    const current = () => segments[segments.length - 1];
+    if (typeof message.content !== "string") {
+      current().push(stripPromptMessageForCloud(message));
+      continue;
+    }
+
+    let buffer: string[] = [];
+    const flush = () => {
+      const text = buffer.join("\n").trim();
+      buffer = [];
+      if (text) current().push(stripPromptMessageForCloud({ ...message, content: text }));
+    };
+
+    for (const line of message.content.split("\n")) {
+      if (tokenIndex < tokens.length && line.includes(tokens[tokenIndex])) {
+        while (buffer.length > 0 && (!buffer[buffer.length - 1].trim() || WEIXIN_CLOUD_TIMESTAMP_ONLY_LINE.test(buffer[buffer.length - 1]))) {
+          buffer.pop();
+        }
+        flush();
+        segments.push([]);
+        tokenIndex += 1;
+        continue;
+      }
+      buffer.push(line);
+    }
+    flush();
+  }
+
+  if (tokenIndex !== tokens.length) {
+    throw new Error("生成微信本地助手运行包失败：未找到微信消息插入点。");
+  }
+  return segments;
 }
 
 function stripPromptMessageForCloud(message: LLMMessage): LLMMessage {
@@ -547,6 +948,9 @@ function buildWeixinCloudWorldBookActivationContext(
   history: ChatMessage[],
 ): string {
   const recentHistory = history
+    // 烘焙模板时历史末尾挂着一串深度哨兵，不能让它们顶掉真正的近期对话，
+    // 否则世界书关键词激活会在最关键的最近 10 条上什么都匹配不到。
+    .filter(message => !isWeixinCloudDepthSlotMessage(message))
     .slice(-10)
     .map(message => message.content)
     .filter(Boolean)
@@ -634,9 +1038,11 @@ async function buildWeixinCloudPromptContext(params: {
   ]);
 
   const now = new Date();
-  const toolsPrompt = usesNativeActions
-    ? "<available_actions>\n需要动作时，可展开对应类别的动作说明；已有具体动作说明时，直接调用具体动作。\n</available_actions>"
-    : formatToolsForPrompt(enabledTools);
+  const promptTimeContext = buildCharacterTimeContext(params.character.timeZone, now);
+  // 微信链路没有工具执行引擎（原生 tool_calls 不解析、文本指令会被清理），
+  // 不下发工具清单/动作横幅，改为明确声明不可用；历史中的工具调用回合
+  // 保留在上下文里（承载剧情连续性），靠声明约束模型不去模仿。
+  const toolsPrompt = "<tool_availability>当前对话正通过微信进行：工具/动作系统不可用。不要输出「获取指令」「执行动作」或任何工具调用格式的内容，也不要模仿历史消息中的工具调用记录，直接以普通对话完成回应。</tool_availability>";
 
   const promptContext: WeixinCloudPromptContext = {
     appId,
@@ -677,7 +1083,10 @@ async function buildWeixinCloudPromptContext(params: {
       ),
     offlineSummaryTag: params.preset?.story_summary_tag?.trim() || "summary",
     enableVision: params.apiConfig.enableImageRecognition === true,
+    mediaReply: true,
     timeAware: params.chatAppSettings.timeAware !== false,
+    promptTimeZone: promptTimeContext.systemTimeZone,
+    promptTimestampIncludeZone: promptTimeContext.hasDifference,
     nativeToolHistory: usesNativeActions,
   };
   const shellCreatedAt = new Date().toISOString();
@@ -779,13 +1188,30 @@ export async function syncAllWeixinBotRuntimesToCloud(
   for (const bot of bots) {
     results.push(await syncWeixinBotRuntimeToCloud(bot.id, options));
   }
+  // 顺带把最新核心逻辑传到桶里：云函数的自更新加载器会优先使用它，
+  // 这样函数部署一次之后，逻辑更新随同步自动生效。失败不阻塞运行包同步。
+  await syncWeixinCloudFunctionCore(options?.cloudConfig).catch(() => {});
   return results;
+}
+
+const WEIXIN_CLOUD_CORE_CODE_PATH = `${WEIXIN_CLOUD_PREFIX}/function-core.mjs`;
+
+/** 把站点携带的 assistant-core.mjs 上传到备份桶，供云函数运行时动态加载。 */
+export async function syncWeixinCloudFunctionCore(cloudConfig?: CloudBackupConfig): Promise<void> {
+  if (typeof window === "undefined") return;
+  const config = cloudConfig ?? loadCloudBackupConfig();
+  if (!isCloudBackupConfigured(config)) return;
+  const res = await fetch("/weixin-local-assistant/assistant-core.mjs", { cache: "no-store" });
+  if (!res.ok) return;
+  const code = await res.text();
+  if (!code.includes("export async function pollOnce")) return;
+  await putObject(config, WEIXIN_CLOUD_CORE_CODE_PATH, code, "text/javascript");
 }
 
 export async function pullWeixinCloudMessagesFromCloud(
   options?: { cloudConfig?: CloudBackupConfig; botId?: string; limitPerBot?: number },
 ): Promise<WeixinCloudMessagePullResult> {
-  await hydrateChatStorage();
+  await Promise.all([hydrateChatStorage(), ensureSettingsStorageHydrated()]);
   const cloudConfig = options?.cloudConfig ?? loadCloudBackupConfig();
   if (!isCloudBackupConfigured(cloudConfig)) {
     throw new Error("请先在数据管理里配置 Supabase 云端备份。");
@@ -839,17 +1265,16 @@ export async function pullWeixinCloudMessagesFromCloud(
       }
     }
 
-    storedMessages
-      .sort((a, b) => cloudStoredMessageTime(a).localeCompare(cloudStoredMessageTime(b)))
-      .forEach((stored) => {
-        const imported = importCloudStoredMessage(stored);
-        if (imported.inserted) {
-          result.added += 1;
-          touchedSessionIds.add(imported.sessionId);
-        } else {
-          result.skipped += 1;
-        }
-      });
+    storedMessages.sort((a, b) => cloudStoredMessageTime(a).localeCompare(cloudStoredMessageTime(b)));
+    for (const stored of storedMessages) {
+      const imported = await importCloudStoredMessage(cloudConfig, stored);
+      if (imported.inserted) {
+        result.added += 1;
+        touchedSessionIds.add(imported.sessionId);
+      } else {
+        result.skipped += 1;
+      }
+    }
   }
 
   for (const sessionId of touchedSessionIds) {
@@ -942,6 +1367,26 @@ export function startWeixinCloudRealtimeSync(): () => void {
     scheduleUploadFlush();
   };
 
+  const onResponseBatchReplaced = (event: Event) => {
+    const detail = (event as CustomEvent).detail as
+      { messages?: ChatMessage[]; rawResponseText?: string } | undefined;
+    if (!Array.isArray(detail?.messages) || typeof detail?.rawResponseText !== "string") return;
+    if (!shouldRun()) return;
+    if (!findWeixinCloudOutboundAnchor(detail.messages)) return;
+
+    // 编辑后的分段沿用原 cloudSync，拉取侧的去重照旧命中；这里把编辑结果回写云端，
+    // 否则助手下一轮从云消息目录读到的仍是编辑前的原文。
+    void syncEditedWeixinCloudMessageToCloud(detail.messages, detail.rawResponseText).catch((err) => {
+      console.warn("[WeixinCloudSync] edited reply write-back failed:", err);
+    });
+
+    // 只回写云消息还不够：这条回复若已经烘焙进当前运行包，助手会因为它的时间戳
+    // 早于运行包生成时刻而在历史过滤阶段把云对象排除，只看到模板里的旧版本。
+    // 重新同步一次运行包才能真正让编辑生效——顺带也是回写失败时的兜底，
+    // 因为本地消息已经是编辑后的内容，重新烘焙同样会带上。
+    scheduleRuntimeSync();
+  };
+
   const onMessagesDeleted = (event: Event) => {
     const messages = (event as CustomEvent).detail?.messages as ChatMessage[] | undefined;
     if (!Array.isArray(messages) || messages.length === 0) return;
@@ -954,8 +1399,41 @@ export function startWeixinCloudRealtimeSync(): () => void {
     });
   };
 
+  // ── 运行包自动同步 ──
+  // Bot 配置变化（添加/删除/启停/重扫码）后 3 秒内自动同步运行包，
+  // 否则云端/本地助手会一直拿着旧 token 和旧配置轮询；
+  // 回到前台和启动时按 1 小时节流做兜底刷新（顺带覆盖 API/预设等变更）。
+  let runtimeSyncInFlight = false;
+  let lastRuntimeSyncAt = 0;
+  let runtimeSyncTimer: number | null = null;
+
+  const syncRuntimesNow = async (force = false) => {
+    if (stopped || runtimeSyncInFlight || !shouldRun()) return;
+    if (!force && Date.now() - lastRuntimeSyncAt < RUNTIME_AUTO_SYNC_THROTTLE_MS) return;
+    runtimeSyncInFlight = true;
+    try {
+      await syncAllWeixinBotRuntimesToCloud();
+      lastRuntimeSyncAt = Date.now();
+    } catch (err) {
+      console.warn("[WeixinCloudSync] runtime auto sync failed:", err);
+    } finally {
+      runtimeSyncInFlight = false;
+    }
+  };
+
+  const scheduleRuntimeSync = () => {
+    if (runtimeSyncTimer) window.clearTimeout(runtimeSyncTimer);
+    runtimeSyncTimer = window.setTimeout(() => {
+      runtimeSyncTimer = null;
+      void syncRuntimesNow(true);
+    }, RUNTIME_CONFIG_SYNC_DEBOUNCE_MS);
+  };
+
   const onVisibility = () => {
-    if (document.visibilityState === "visible") void pullNow(true);
+    if (document.visibilityState === "visible") {
+      void pullNow(true);
+      void syncRuntimesNow(false);
+    }
   };
 
   const onFocus = () => {
@@ -963,10 +1441,13 @@ export function startWeixinCloudRealtimeSync(): () => void {
   };
 
   const onConfigChanged = () => {
-    if (shouldRun()) void pullNow(true);
+    if (!shouldRun()) return;
+    void pullNow(true);
+    scheduleRuntimeSync();
   };
 
   window.addEventListener(CHAT_MESSAGE_PUSHED_EVENT, onMessagePushed);
+  window.addEventListener(CHAT_RESPONSE_BATCH_REPLACED_EVENT, onResponseBatchReplaced);
   window.addEventListener(CHAT_MESSAGES_DELETED_EVENT, onMessagesDeleted);
   document.addEventListener("visibilitychange", onVisibility);
   window.addEventListener("focus", onFocus);
@@ -976,12 +1457,15 @@ export function startWeixinCloudRealtimeSync(): () => void {
     void pullNow(false);
   }, REALTIME_PULL_INTERVAL_MS);
   void pullNow(true);
+  void syncRuntimesNow(false);
 
   return () => {
     stopped = true;
     window.clearInterval(interval);
     if (uploadFlushTimer) window.clearTimeout(uploadFlushTimer);
+    if (runtimeSyncTimer) window.clearTimeout(runtimeSyncTimer);
     window.removeEventListener(CHAT_MESSAGE_PUSHED_EVENT, onMessagePushed);
+    window.removeEventListener(CHAT_RESPONSE_BATCH_REPLACED_EVENT, onResponseBatchReplaced);
     window.removeEventListener(CHAT_MESSAGES_DELETED_EVENT, onMessagesDeleted);
     document.removeEventListener("visibilitychange", onVisibility);
     window.removeEventListener("focus", onFocus);
@@ -1023,6 +1507,59 @@ export async function syncLocalWeixinCloudMessageToCloud(message: ChatMessage): 
     cloudConfig,
     weixinCloudMessagePath(target.bot.id, externalId),
     JSON.stringify(payload, null, 2),
+    "application/json",
+  );
+  return true;
+}
+
+/**
+ * 长按编辑一条从微信拉回来的回复后，把编辑结果就地覆盖回同一条云消息。
+ *
+ * 不能走 syncLocalWeixinCloudMessageToCloud：那条路会新建 `local_<msgId>` 对象，
+ * 云端就同时存在原文与编辑版，助手组提示词时两份都读得到。这里只改 content，
+ * 保留 externalId / raw / needsReply 等字段，云端对象数量不变。
+ */
+export function findWeixinCloudOutboundAnchor(messages: ChatMessage[]): ChatMessage | undefined {
+  return messages.find(message =>
+    message.cloudSync?.source === "weixin-cloud"
+    && message.cloudSync.direction === "outbound"
+    && Boolean(message.cloudSync.botId)
+    && Boolean(message.cloudSync.externalId),
+  );
+}
+
+export async function syncEditedWeixinCloudMessageToCloud(
+  messages: ChatMessage[],
+  rawResponseText: string,
+): Promise<boolean> {
+  const anchor = findWeixinCloudOutboundAnchor(messages);
+  if (!anchor?.cloudSync?.botId || !anchor.cloudSync.externalId) return false;
+  if (loadWeixinCloudSyncConfig().enabled !== true) return false;
+
+  const cloudConfig = loadCloudBackupConfig();
+  if (!isCloudBackupConfigured(cloudConfig)) return false;
+
+  const content = rawResponseText.trim();
+  if (!content) return false;
+
+  const path = weixinCloudMessagePath(anchor.cloudSync.botId, anchor.cloudSync.externalId);
+  const blob = await getObject(cloudConfig, path);
+  // 云端原件已被删掉（或还没落盘）就不补建：凭空造一条会让助手把它当新消息处理。
+  if (!blob) return false;
+
+  let stored: WeixinCloudStoredMessage;
+  try {
+    stored = JSON.parse(await blob.text()) as WeixinCloudStoredMessage;
+  } catch {
+    return false;
+  }
+  if (!isCloudStoredMessage(stored)) return false;
+  if (stored.content === content) return true;
+
+  await putObject(
+    cloudConfig,
+    path,
+    JSON.stringify({ ...stored, content, editedAt: new Date().toISOString() }, null, 2),
     "application/json",
   );
   return true;
@@ -1110,7 +1647,10 @@ function sanitizePathPart(value: string): string {
   return value.replace(/[^a-zA-Z0-9_-]/g, "_");
 }
 
-function importCloudStoredMessage(stored: WeixinCloudStoredMessage): { inserted: boolean; sessionId: string } {
+async function importCloudStoredMessage(
+  cloudConfig: CloudBackupConfig,
+  stored: WeixinCloudStoredMessage,
+): Promise<{ inserted: boolean; sessionId: string }> {
   if (!isCloudStoredMessage(stored)) return { inserted: false, sessionId: "" };
   if (isLocalUploadedCloudMessage(stored)) return { inserted: false, sessionId: "" };
   const session = createOrGetSession(stored.characterId);
@@ -1122,11 +1662,19 @@ function importCloudStoredMessage(stored: WeixinCloudStoredMessage): { inserted:
     return importCloudAssistantMessage(stored, session, createdAt);
   }
   const id = cloudMessageId(stored);
+  if (loadChatMessages(session.id).some(message => message.id === id)) {
+    return { inserted: false, sessionId: session.id };
+  }
+  // 微信收到的图片：去重之后才下载，转成 data URL 以图片气泡展示
+  const imageDataUrl = stored.imagePath
+    ? await loadCloudStoredMessageImage(cloudConfig, stored).catch(() => undefined)
+    : undefined;
   const msg: ChatMessage = {
     id,
     sessionId: session.id,
     role: stored.role,
-    content: stored.content,
+    content: imageDataUrl ? "" : stored.content,
+    ...(imageDataUrl ? { mediaType: "image" as const, mediaUrl: imageDataUrl } : {}),
     status: "sent",
     createdAt,
     cloudSync: {
@@ -1138,6 +1686,44 @@ function importCloudStoredMessage(stored: WeixinCloudStoredMessage): { inserted:
     },
   };
   return { inserted: upsertImportedChatMessage(msg).inserted, sessionId: session.id };
+}
+
+async function loadCloudStoredMessageImage(
+  cloudConfig: CloudBackupConfig,
+  stored: WeixinCloudStoredMessage,
+): Promise<string | undefined> {
+  if (!stored.imagePath || !stored.imagePath.startsWith("weixin-cloud/media/")) return undefined;
+  const blob = await getObject(cloudConfig, stored.imagePath);
+  if (!blob) return undefined;
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  if (bytes.length === 0) return undefined;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  const mime = stored.imageMime || blob.type || "image/jpeg";
+  return `data:${mime};base64,${btoa(binary)}`;
+}
+
+/** 导入前按角色绑定的正则脚本整形（编辑类、placement=2），与聊天室生成/编辑路径同一套处理。 */
+function normalizeCloudAssistantContentForImport(
+  stored: Pick<WeixinCloudStoredMessage, "content" | "characterId">,
+  characterName: string,
+): string {
+  const content = stored.content;
+  try {
+    const bindings = loadBindingConfig();
+    const slot = resolveBinding(bindings, stored.characterId, "chat");
+    const allRegexes = loadRegexes();
+    const regexes = (slot.regexIds || [])
+      .map(id => allRegexes.find(item => item.id === id))
+      .filter((item): item is RegexConfig => Boolean(item));
+    if (regexes.length === 0) return content;
+    const macroEngine = new MacroEngine(characterName, resolveUserIdentity(stored.characterId)?.name || "你");
+    return applyEditRegex(content, regexes, 2, { macroEngine, activeTags: ["chat", "text"] });
+  } catch {
+    return content;
+  }
 }
 
 function importCloudAssistantMessage(
@@ -1153,7 +1739,17 @@ function importCloudAssistantMessage(
   if (existing) return { inserted: false, sessionId: session.id };
 
   const characterName = loadCharacters().find(item => item.id === stored.characterId)?.name || "对方";
-  const parsed = parseAIResponse(stored.content, getLatestCharacterStateValues(stored.characterId));
+  // 兜底再剥一次幻觉时间戳：助手侧已经剥过，但旧运行包/旧云函数按老正则清洗，
+  // 桶里存量消息仍可能残留 (2026-08-19 13:54 Asia/Shanghai) 这类尾巴。
+  // 放在正则整形之前，长按编辑时看到的原文（rawResponseText）也是干净的。
+  const strippedContent = stripHallucinatedTimestamps(stored.content);
+  // 与聊天室编辑/生成路径保持一致：先跑角色绑定的编辑类正则整形，再解析。
+  // 否则状态栏等内容与正则美化脚本期望的格式对不上（导入的消息会显示成纯文本）。
+  const normalizedContent = normalizeCloudAssistantContentForImport(
+    { content: strippedContent, characterId: stored.characterId },
+    characterName,
+  );
+  const parsed = parseAIResponse(normalizedContent, getLatestCharacterStateValues(stored.characterId));
   const visibleParts = parsed.parts.filter(part =>
     part.mediaType !== "voice_call"
     && part.mediaType !== "video_call"
@@ -1175,7 +1771,7 @@ function importCloudAssistantMessage(
         content: `${pokeSender} 拍了拍 ${pokeTarget}`,
         mediaType: "poke",
         mediaData: { pokeSender, pokeTarget },
-      }));
+      }, strippedContent));
       return;
     }
     messages.push(makeCloudImportedMessage(stored, session.id, createdAt, index, {
@@ -1187,7 +1783,7 @@ function importCloudAssistantMessage(
       innerMonologue: index === 0 && parsed.innerMonologue ? parsed.innerMonologue : undefined,
       stateValues: index === 0 && parsed.stateValues.length > 0 ? parsed.stateValues : undefined,
       freshStateValues: index === 0 ? parsed.freshStateValues : undefined,
-    }));
+    }, strippedContent));
   });
 
   if (messages.length === 0 && (parsed.statusPanel || parsed.innerMonologue || parsed.stateValues.length > 0)) {
@@ -1198,13 +1794,13 @@ function importCloudAssistantMessage(
       innerMonologue: parsed.innerMonologue || undefined,
       stateValues: parsed.stateValues.length > 0 ? parsed.stateValues : undefined,
       freshStateValues: parsed.freshStateValues,
-    }));
+    }, strippedContent));
   }
   if (messages.length === 0) {
     messages.push(makeCloudImportedMessage(stored, session.id, createdAt, 0, {
       role: "assistant",
-      content: stored.content,
-    }));
+      content: normalizedContent,
+    }, strippedContent));
   }
 
   let inserted = false;
@@ -1220,6 +1816,7 @@ function makeCloudImportedMessage(
   createdAt: string,
   index: number,
   patch: Partial<ChatMessage> & Pick<ChatMessage, "role" | "content">,
+  rawResponseText: string = stored.content,
 ): ChatMessage {
   const baseTime = new Date(createdAt).getTime();
   const safeTime = Number.isFinite(baseTime) ? baseTime : Date.now();
@@ -1228,6 +1825,10 @@ function makeCloudImportedMessage(
     sessionId,
     status: "sent",
     createdAt: new Date(safeTime + index).toISOString(),
+    // 同一条云端回复的所有分段共享批次：长按编辑时可以像普通消息一样
+    // 编辑整个批次的原始输出（含状态栏），保存后重新分段。
+    responseBatchId: `wxcloud_batch_${cloudMessageId(stored)}`,
+    rawResponseText,
     ...patch,
     cloudSync: {
       source: "weixin-cloud",
